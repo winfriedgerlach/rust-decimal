@@ -520,11 +520,14 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
 
     let mut sticky = 0u32;
     let mut remainder = 0u32;
+    // The divisor of the last step, which the remainder is a part of. 1 until there is a step.
+    let mut last_power = 1u32;
 
     while rescale_target > 0 || *upper > TARGET {
         sticky |= remainder;
         let power_idx = rescale_target.clamp(1, MAX_I32_SCALE) as usize;
         let power = POWERS_10[power_idx];
+        last_power = power;
 
         remainder = 0;
         for i in (0..=*upper).rev() {
@@ -548,8 +551,10 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
         }
     }
 
-    let sticky_combined = sticky | remainder;
-    if sticky_combined > 0 && remainder > 0 && ((data[0] & 1) != 0 || remainder > 1) {
+    // Round half to even, as `Buf24::rescale` does: up when more than half of the last divisor
+    // is left, or exactly half and either the quotient is odd or an earlier step left digits.
+    let half = last_power / 2;
+    if remainder != 0 && (remainder > half || (remainder == half && ((data[0] & 1) != 0 || sticky != 0))) {
         let mut carry = true;
         for word in data.iter_mut() {
             if carry {
@@ -580,6 +585,11 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
                 *upper -= 1;
             }
             *scale -= 1;
+            // Round this division too. The value was rounded up just before, so digits were
+            // dropped: a remainder of exactly half is more than half of the exact value.
+            if rem2 >= 5 {
+                add_one(data);
+            }
         }
     }
 
@@ -925,4 +935,171 @@ pub(crate) fn cos_wide(value: &Decimal) -> Option<Decimal> {
     let mut out = result.to_decimal()?;
     out.normalize_assign();
     Some(out)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// `words / 10^digits`, rounded half to even, computed one digit at a time: a check of
+    /// `rescale_buf` which does not share its steps or its rounding.
+    fn rounded_quotient<const N: usize>(mut words: [u32; N], digits: i32) -> [u32; N] {
+        let mut highest_dropped = 0;
+        let mut lower_dropped = false;
+        for _ in 0..digits {
+            lower_dropped |= highest_dropped != 0;
+            let mut remainder = 0u64;
+            for word in words.iter_mut().rev() {
+                let num = (remainder << 32) | u64::from(*word);
+                *word = (num / 10) as u32;
+                remainder = num % 10;
+            }
+            highest_dropped = remainder;
+        }
+        let odd = words[0] & 1 != 0;
+        if highest_dropped > 5 || (highest_dropped == 5 && (lower_dropped || odd)) {
+            add_one(&mut words);
+        }
+        words
+    }
+
+    /// Checks that, if `rescale_buf` succeeds, the result is the input rounded half to even at
+    /// the scale it chose. Returns whether it succeeded.
+    fn assert_rescale_rounds_half_to_even<const N: usize, const TARGET: usize>(words: [u32; N], scale: i32) -> bool {
+        let mut data = words;
+        let mut upper = words.iter().rposition(|it| *it != 0).unwrap_or(0);
+        let mut new_scale = scale;
+        if rescale_buf::<N, TARGET>(&mut data, &mut upper, &mut new_scale).is_none() {
+            return false;
+        }
+        assert_eq!(
+            rounded_quotient(words, scale - new_scale),
+            data,
+            "{words:?} at scale {scale}, to scale {new_scale}"
+        );
+        true
+    }
+
+    fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    fn words<const N: usize>(value: u128) -> [u32; N] {
+        let mut words = [0u32; N];
+        for (i, word) in words.iter_mut().enumerate().take(4) {
+            *word = (value >> (32 * i)) as u32;
+        }
+        words
+    }
+
+    #[test]
+    fn to_decimal_rounds_half_to_even() {
+        // nine more digits than fit, at scale 37: to_decimal removes them to get to scale 28
+        let odd: u128 = 12_345_678_901_234_567_890_123_456_789;
+        let even = odd - 1;
+        for (kept, dropped, expected) in [
+            (odd, 0, "1.2345678901234567890123456789"),
+            (odd, 1, "1.2345678901234567890123456789"),
+            (odd, 2, "1.2345678901234567890123456789"),
+            (odd, 499_999_999, "1.2345678901234567890123456789"),
+            (odd, 500_000_000, "1.2345678901234567890123456790"),
+            (odd, 999_999_999, "1.2345678901234567890123456790"),
+            (even, 1, "1.2345678901234567890123456788"),
+            (even, 2, "1.2345678901234567890123456788"),
+            (even, 500_000_000, "1.2345678901234567890123456788"),
+            (even, 500_000_001, "1.2345678901234567890123456789"),
+        ] {
+            let value = DecWide {
+                data: words(kept * 1_000_000_000 + dropped),
+                scale: 37,
+                negative: false,
+            };
+            let mut text = alloc::string::String::new();
+            core::fmt::Write::write_fmt(&mut text, format_args!("{}", value.to_decimal().unwrap())).unwrap();
+            assert_eq!(expected, text, "{kept} with {dropped} dropped");
+        }
+    }
+
+    #[test]
+    fn half_with_digits_dropped_before_rounds_up() {
+        // 18 digits to remove in two steps: the last leaves exactly half, the first leaves a 1
+        let even: u128 = 12_345_678_901_234_567_890_123_456_788;
+        let dropped = [1u32, 500_000_000];
+        // even * 10^18 + 500_000_000 * 10^9 + 1, as words
+        let mut value = words::<6>(even);
+        for &part in dropped.iter().rev() {
+            let mut carry = u64::from(part);
+            for word in value.iter_mut() {
+                carry += u64::from(*word) * 1_000_000_000;
+                *word = carry as u32;
+                carry >>= 32;
+            }
+        }
+        let decimal = DecWide {
+            data: value,
+            scale: 46,
+            negative: false,
+        }
+        .to_decimal()
+        .unwrap();
+        assert_eq!(Decimal::from_i128_with_scale((even + 1) as i128, 28), decimal);
+    }
+
+    #[test]
+    fn rounding_up_past_the_target_rounds_again() {
+        // A quotient of 192 ones which is rounded up carries into the next word, and is divided
+        // by 10 once more: that is rounded too, not truncated. The rescale of a product ends with
+        // such a quotient when 31, 34 or 37 digits are dropped below it (in `to_decimal`, the
+        // estimate of the digits to drop never allows it).
+        for digits in [31, 34, 37] {
+            for dropped in [10u128.pow(digits) / 2 + 1, 10u128.pow(digits) - 1] {
+                let mut value = [0u32; 12];
+                value[..6].fill(u32::MAX);
+                for _ in 0..digits {
+                    let mut carry = 0u64;
+                    for word in value.iter_mut() {
+                        carry += u64::from(*word) * 10;
+                        *word = carry as u32;
+                        carry >>= 32;
+                    }
+                }
+                let mut carry = 0u128;
+                for (i, word) in value.iter_mut().enumerate() {
+                    carry += u128::from(*word) + if i < 4 { (dropped >> (32 * i)) & 0xFFFF_FFFF } else { 0 };
+                    *word = carry as u32;
+                    carry >>= 32;
+                }
+                // at the lowest scale, there is no digit left for the extra division
+                let succeeded = (digits as i32..=digits as i32 + 57)
+                    .filter(|scale| assert_rescale_rounds_half_to_even::<12, 5>(value, *scale))
+                    .count();
+                assert_eq!(57, succeeded, "{digits} digits");
+            }
+        }
+    }
+
+    #[test]
+    fn rescale_rounds_half_to_even_for_random_values() {
+        let mut next = xorshift(0x9E37_79B9_7F4A_7C15);
+        let mut succeeded = 0;
+        for _ in 0..50_000 {
+            let len = (next() % 13) as usize;
+            let mut wide = [0u32; 12];
+            for word in wide.iter_mut().take(len) {
+                *word = next() as u32;
+            }
+            succeeded += usize::from(assert_rescale_rounds_half_to_even::<12, 5>(wide, (next() % 121) as i32));
+            let mut short = [0u32; 6];
+            short.copy_from_slice(&wide[..6]);
+            succeeded += usize::from(assert_rescale_rounds_half_to_even::<6, 2>(short, (next() % 61) as i32));
+        }
+        // most inputs have a scale which allows the rescale
+        assert!(succeeded > 50_000, "{succeeded}");
+    }
 }
